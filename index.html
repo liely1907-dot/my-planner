@@ -165,8 +165,9 @@
 
       <!-- Cloud Sync Status Button -->
       <button id="syncStatusBtn" onclick="openSyncModal()" class="flex items-center gap-2 px-3 py-2 rounded-full bg-white/85 hover:bg-white border border-blush-border text-xs font-medium text-blush-plum shadow-sm transition-all shrink-0">
+        <img id="syncAvatar" class="hidden w-5 h-5 rounded-full object-cover border border-blush-border" alt="" />
         <span id="syncDot" class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
-        <span id="syncLabel" class="hidden sm:inline">מתחבר לסנכרון...</span>
+        <span id="syncLabel" class="hidden sm:inline">התחברי לסנכרון</span>
       </button>
     </div>
   </header>
@@ -521,8 +522,18 @@
   <!-- ==================== FIREBASE & APPLICATION SCRIPT ==================== -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
     import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // ==================== PERSONAL FIREBASE CONFIGURATION ====================
+    const USER_FIREBASE_CONFIG = {
+      apiKey: "AIzaSyBK6q4NtsTNZyXCtHLqhJtcx5--GkPISqs",
+      authDomain: "my-planner-87bdb.firebaseapp.com",
+      projectId: "my-planner-87bdb",
+      storageBucket: "my-planner-87bdb.firebasestorage.app",
+      messagingSenderId: "1003410280772",
+      appId: "1:1003410280772:web:df44698ad8e076f3bfc711"
+    };
 
     // ==================== CONSTANTS & HELPERS ====================
     const HEBREW_MONTHS = [
@@ -704,9 +715,11 @@
     };
 
     // Firebase runtime refs
+    let auth = null;
     let db = null;
     let currentUser = null;
     let docRef = null;
+    let unsubscribeSnapshot = null;
     let isCloudConnected = false;
 
     // ==================== CALENDAR HELPERS ====================
@@ -737,6 +750,7 @@
     function updateSyncBadge(status, label) {
       const dot = document.getElementById('syncDot');
       const lbl = document.getElementById('syncLabel');
+      const avatar = document.getElementById('syncAvatar');
       if (!dot || !lbl) return;
       dot.className = 'w-2.5 h-2.5 rounded-full ' + (
         status === 'cloud' ? 'bg-emerald-400' :
@@ -744,6 +758,14 @@
         status === 'saving' ? 'bg-amber-400 animate-pulse' : 'bg-rose-400'
       );
       lbl.textContent = label;
+      if (avatar) {
+        if (currentUser?.photoURL && (status === 'cloud' || status === 'saving')) {
+          avatar.src = currentUser.photoURL;
+          avatar.classList.remove('hidden');
+        } else {
+          avatar.classList.add('hidden');
+        }
+      }
     }
 
     function normalizeState(data) {
@@ -782,13 +804,14 @@
         try {
           updateSyncBadge('saving', 'שומר בענן...');
           await setDoc(docRef, { ...state, updatedAt: Date.now() }, { merge: true });
-          updateSyncBadge('cloud', 'מסונכרן בענן ✓');
+          const firstName = currentUser?.displayName ? currentUser.displayName.split(' ')[0] : 'ענן';
+          updateSyncBadge('cloud', `מסונכרן (${firstName}) ✓`);
         } catch (err) {
           console.error('Cloud save error:', err);
-          updateSyncBadge('local', 'שמור מקומית');
+          updateSyncBadge('local', 'שגיאת סנכרון');
         }
       } else {
-        updateSyncBadge('local', 'שמור במכשיר ✓');
+        updateSyncBadge('local', 'התחברי לסנכרון');
       }
 
       if (showNotification) {
@@ -801,35 +824,36 @@
       renderAll();
 
       try {
-        const rawConfig = typeof __firebase_config !== 'undefined' ? __firebase_config : null;
-        if (!rawConfig) {
-          updateSyncBadge('local', 'שמור במכשיר ✓');
-          return;
-        }
-
-        const firebaseConfig = typeof rawConfig === 'string' ? JSON.parse(rawConfig) : rawConfig;
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'blush-planner-default';
-        const app = initializeApp(firebaseConfig);
-        const auth = getAuth(app);
+        const app = initializeApp(USER_FIREBASE_CONFIG);
+        auth = getAuth(app);
         db = getFirestore(app);
 
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
-        }
-
         onAuthStateChanged(auth, (user) => {
-          if (!user) return;
-          currentUser = user;
-          docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'planner', 'main');
-          isCloudConnected = true;
-          updateSyncBadge('cloud', 'מסונכרן בענן ✓');
+          if (unsubscribeSnapshot) {
+            unsubscribeSnapshot();
+            unsubscribeSnapshot = null;
+          }
 
-          onSnapshot(docRef, (snap) => {
+          if (!user) {
+            currentUser = null;
+            docRef = null;
+            isCloudConnected = false;
+            updateSyncBadge('local', 'התחברי לסנכרון');
+            return;
+          }
+
+          currentUser = user;
+          docRef = doc(db, 'users', user.uid, 'planner', 'main');
+          isCloudConnected = true;
+          const firstName = user.displayName ? user.displayName.split(' ')[0] : 'ענן';
+          updateSyncBadge('cloud', `מסונכרן (${firstName}) ✓`);
+
+          unsubscribeSnapshot = onSnapshot(docRef, (snap) => {
             if (snap.exists()) {
               state = normalizeState(snap.data());
-              localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+              try {
+                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+              } catch (e) {}
               renderAll();
             } else {
               saveStateToCloud(false);
@@ -837,7 +861,7 @@
           }, (err) => {
             console.warn('Firestore snapshot error:', err);
             isCloudConnected = false;
-            updateSyncBadge('local', 'שמור במכשיר ✓');
+            updateSyncBadge('local', 'שמור במכשיר');
           });
         });
       } catch (err) {
@@ -845,6 +869,46 @@
         updateSyncBadge('local', 'שמור במכשיר ✓');
       }
     }
+
+    window.signInWithGoogle = async () => {
+      if (!auth) {
+        showToast('חיבור לענן לא זמין כרגע');
+        return;
+      }
+      try {
+        const provider = new GoogleAuthProvider();
+        await signInWithPopup(auth, provider);
+        closeModal();
+        showToast('התחברת בהצלחה! הנתונים מסונכרנים בענן ♡');
+      } catch (err) {
+        console.error('Google Sign-In error:', err);
+        const errBox = document.getElementById('authErrorBox');
+        let msg = 'אירעה שגיאה בהתחברות. נסי שוב.';
+        if (err.code === 'auth/popup-closed-by-user') return;
+        if (err.code === 'auth/unauthorized-domain') {
+          msg = 'הדומיין הזה עדיין לא מאושר ב-Firebase. היכנסי ל-Authentication ← Settings ← Authorized domains והוסיפי את כתובת ה-GitHub Pages שלך.';
+        } else if (err.code === 'auth/popup-blocked') {
+          msg = 'הדפדפן חסם את חלון ההתחברות. אשרי חלונות קופצים ונסי שוב.';
+        }
+        if (errBox) {
+          errBox.textContent = msg;
+          errBox.classList.remove('hidden');
+        } else {
+          showToast(msg);
+        }
+      }
+    };
+
+    window.signOutFromGoogle = async () => {
+      if (!auth) return;
+      try {
+        await signOut(auth);
+        closeModal();
+        showToast('התנתקת מהחשבון');
+      } catch (err) {
+        console.error('Sign-Out error:', err);
+      }
+    };
 
     // ==================== RENDER FUNCTIONS ====================
     function renderAll() {
@@ -1706,20 +1770,49 @@
     };
 
     window.openSyncModal = () => {
-      openModal('סטטוס שמירה וסנכרון ☁️', `
-        <div class="space-y-3 text-xs sm:text-sm text-blush-text leading-relaxed">
-          <p>${isCloudConnected
-            ? 'היומן שלך מחובר ומסונכרן בזמן אמת בענן. כל שינוי שתבצעי נשמר אוטומטית.'
-            : 'הנתונים שלך נשמרים אוטומטית בדפדפן (שמירה מקומית). כשתעלי את האתר לאוויר ניתן לחבר סנכרון ענן מלא בין מכשירים.'
-          }</p>
-          <div class="p-3 rounded-xl bg-blush-bg border border-blush-border text-xs text-blush-muted">
-            סטטוס נוכחי: <b class="text-blush-plum">${isCloudConnected ? 'מחובר לענן ✓' : 'שמירה מקומית פעילה ✓'}</b>
+      if (currentUser) {
+        openModal('סנכרון בענן מחובר ☁️', `
+          <div class="space-y-4 text-xs sm:text-sm text-blush-text">
+            <div class="flex items-center gap-3 p-3.5 rounded-2xl bg-blush-bg border border-blush-border">
+              ${currentUser.photoURL
+                ? `<img src="${escapeHTML(currentUser.photoURL)}" class="w-11 h-11 rounded-full border border-blush-border object-cover" alt="" />`
+                : `<div class="w-11 h-11 rounded-full bg-blush-soft text-blush-plum font-bold flex items-center justify-center text-base">♡</div>`
+              }
+              <div class="min-w-0">
+                <p class="font-bold text-blush-plum truncate">${escapeHTML(currentUser.displayName || 'משתמשת מחוברת')}</p>
+                <p class="text-xs text-blush-muted truncate" dir="ltr">${escapeHTML(currentUser.email || '')}</p>
+              </div>
+            </div>
+            <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+              ✓ היומן שלך מסונכרן אוטומטית בזמן אמת בין המחשב לטלפון.
+            </div>
+            <div class="flex items-center justify-between pt-2">
+              <button onclick="signOutFromGoogle()" class="px-3.5 py-2 rounded-xl text-xs font-medium text-rose-600 hover:bg-rose-50 transition-colors">התנתקות</button>
+              <div class="flex gap-2">
+                <button onclick="saveStateToCloud(true); closeModal();" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-blush-soft text-blush-plum hover:bg-blush-border transition-colors">סנכרני עכשיו</button>
+                <button onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-blush-accent text-white hover:bg-blush-accentHover">סגירה</button>
+              </div>
+            </div>
           </div>
-          <div class="flex justify-end pt-2">
-            <button onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-blush-accent text-white hover:bg-blush-accentHover">מעולה</button>
+        `);
+      } else {
+        openModal('התחברות וסנכרון בין מכשירים ☁️', `
+          <div class="space-y-4 text-xs sm:text-sm text-blush-text leading-relaxed">
+            <p>התחברי עם חשבון הגוגל שלך כדי לשמור את היומן בענן ולסנכרן אותו אוטומטית בין המחשב לטלפון.</p>
+            <div id="authErrorBox" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 leading-relaxed"></div>
+            <button onclick="signInWithGoogle()" class="w-full py-3 px-4 rounded-2xl bg-white hover:bg-blush-bg border-2 border-blush-border hover:border-blush-accent text-blush-plum font-bold text-sm flex items-center justify-center gap-3 shadow-sm transition-all">
+              <svg class="w-5 h-5" viewBox="0 0 24 24">
+                <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+                <path fill="#34A853" d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"/>
+                <path fill="#FBBC05" d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"/>
+                <path fill="#EA4335" d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+              </svg>
+              <span>התחברות עם Google</span>
+            </button>
+            <p class="text-[11px] text-blush-muted text-center">הנתונים שלך פרטיים ומאובטחים — רק את יכולה לראות ולערוך אותם 🔒</p>
           </div>
-        </div>
-      `);
+        `);
+      }
     };
 
     // ==================== MODALS: CALENDARS, TASKS, ASSIGNMENTS, HABITS, EVENTS, LINKS ====================
