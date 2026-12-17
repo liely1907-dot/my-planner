@@ -195,11 +195,19 @@
         </div>
       </nav>
 
-      <!-- Google Calendar ICS Import Prominent Button -->
-      <button onclick="openIcsImportModal()" class="w-full py-3 px-4 rounded-[18px] bg-gradient-to-l from-[#FCE9EF] to-[#FFF0F5] hover:from-[#F8D7E2] hover:to-[#FCE9EF] border border-blush-border text-blush-plum font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-soft transition-all">
-        <span class="text-base">📆</span>
-        <span>ייבוא מגוגל קלנדר (.ics)</span>
-      </button>
+      <!-- Live Google Calendar Sync Prominent Button -->
+      <div class="space-y-2">
+        <button id="gcalSyncSidebarBtn" onclick="syncGoogleCalendar(false)" class="w-full py-3 px-4 rounded-[18px] bg-gradient-to-l from-[#C96886] to-[#D67A96] hover:from-[#B55573] hover:to-[#C96886] text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-soft transition-all">
+          <span class="text-base">🔄</span>
+          <span id="gcalSyncSidebarLabel">סנכרון חי מגוגל קלנדר</span>
+        </button>
+
+        <!-- Google Calendar ICS Import Secondary Button -->
+        <button onclick="openIcsImportModal()" class="w-full py-2 px-3 rounded-[14px] bg-white/80 hover:bg-blush-soft/70 border border-blush-border text-blush-muted hover:text-blush-plum font-medium text-[11px] flex items-center justify-center gap-1.5 transition-all">
+          <span>📆</span>
+          <span>או ייבוא ידני מקובץ (.ics)</span>
+        </button>
+      </div>
 
       <!-- 2. Interactive Mini Calendar -->
       <section class="planner-card p-4">
@@ -360,8 +368,8 @@
                 <button id="schedViewDayBtn" onclick="setScheduleViewMode('day')" class="px-3 py-1 rounded-full font-medium transition-colors">יום</button>
                 <button id="schedViewWeekBtn" onclick="setScheduleViewMode('week')" class="px-3 py-1 rounded-full font-medium transition-colors">שבוע מלא</button>
               </div>
-              <button onclick="openIcsImportModal()" class="text-xs font-semibold px-3 py-1.5 rounded-full bg-blush-soft text-blush-plum hover:bg-blush-border transition-colors" title="ייבוא קובץ .ics מגוגל קלנדר">
-                📆 ייבוא .ics
+              <button onclick="syncGoogleCalendar(false)" class="text-xs font-semibold px-3 py-1.5 rounded-full bg-blush-soft text-blush-plum hover:bg-blush-border transition-colors" title="סנכרון חי מגוגל קלנדר">
+                🔄 סנכרן גוגל
               </button>
               <button onclick="openEventModal()" class="text-xs font-semibold px-3 py-1.5 rounded-full bg-blush-accent text-white hover:bg-blush-accentHover transition-colors">
                 + אירוע
@@ -571,8 +579,6 @@
       { hex: '#88C999', label: 'ירוק רך' }
     ];
 
-    const LOCAL_STORAGE_KEY = 'blush_planner_state_v2';
-
     function formatDateISO(date) {
       const y = date.getFullYear();
       const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -721,165 +727,153 @@
     let docRef = null;
     let unsubscribeSnapshot = null;
     let isCloudConnected = false;
+    let gcalAccessToken = null;
+    let isSyncingGCal = false;
+    let pendingGoogleCalendars = [];
 
-    // ==================== CALENDAR HELPERS ====================
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'my-planner';
+
+    // ==================== STATE & CALENDAR HELPERS ====================
+    function normalizeState(raw) {
+      const def = getDefaultState();
+      const merged = {
+        ...def,
+        ...(raw || {}),
+        settings: { ...def.settings, ...(raw?.settings || {}) },
+        hydration: raw?.hydration?.date === todayISO ? raw.hydration : { date: todayISO, count: 0 },
+        calendars: Array.isArray(raw?.calendars) && raw.calendars.length ? raw.calendars : def.calendars,
+        links: Array.isArray(raw?.links) ? raw.links : def.links,
+        tasks: Array.isArray(raw?.tasks) ? raw.tasks : def.tasks,
+        assignments: Array.isArray(raw?.assignments) ? raw.assignments : def.assignments,
+        habits: Array.isArray(raw?.habits) ? raw.habits : def.habits,
+        habitLogs: raw?.habitLogs && typeof raw.habitLogs === 'object' ? raw.habitLogs : def.habitLogs,
+        schedule: raw?.schedule && typeof raw.schedule === 'object' ? raw.schedule : def.schedule
+      };
+      return merged;
+    }
+
     function getCalendarById(calId) {
-      if (!state.calendars || !state.calendars.length) {
-        return { id: 'default', name: 'כללי', color: '#E88BA5', visible: true };
-      }
-      return state.calendars.find(c => c.id === calId) || state.calendars[0];
+      const cals = state.calendars || [];
+      return cals.find(c => c.id === calId) || cals[0] || { id: 'default', name: 'כללי', color: '#E88BA5', visible: true };
     }
 
     function isEventVisible(ev) {
-      if (!ev.calendarId) return true;
-      const cal = state.calendars.find(c => c.id === ev.calendarId);
-      return cal ? cal.visible !== false : true;
+      const cal = getCalendarById(ev?.calendarId);
+      return cal.visible !== false;
     }
 
     function getCalendarEventCount(calId) {
+      const fallbackId = state.calendars?.[0]?.id;
       let count = 0;
-      Object.values(state.schedule || {}).forEach(arr => {
-        (arr || []).forEach(ev => {
-          if (ev.calendarId === calId) count++;
+      Object.values(state.schedule || {}).forEach(dayArr => {
+        (dayArr || []).forEach(ev => {
+          const evCalId = ev.calendarId || fallbackId;
+          if (evCalId === calId) count++;
         });
       });
       return count;
     }
 
-    // ==================== STORAGE & CLOUD SYNC ====================
-    function updateSyncBadge(status, label) {
+    // ==================== CLOUD SYNC (FIREBASE) ====================
+    function updateSyncUI() {
       const dot = document.getElementById('syncDot');
-      const lbl = document.getElementById('syncLabel');
+      const label = document.getElementById('syncLabel');
       const avatar = document.getElementById('syncAvatar');
-      if (!dot || !lbl) return;
-      dot.className = 'w-2.5 h-2.5 rounded-full ' + (
-        status === 'cloud' ? 'bg-emerald-400' :
-        status === 'local' ? 'bg-blush-accent' :
-        status === 'saving' ? 'bg-amber-400 animate-pulse' : 'bg-rose-400'
-      );
-      lbl.textContent = label;
-      if (avatar) {
-        if (currentUser?.photoURL && (status === 'cloud' || status === 'saving')) {
+      if (!dot || !label || !avatar) return;
+
+      if (currentUser) {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400';
+        label.textContent = currentUser.displayName ? currentUser.displayName.split(' ')[0] : 'מחוברת';
+        if (currentUser.photoURL) {
           avatar.src = currentUser.photoURL;
           avatar.classList.remove('hidden');
         } else {
           avatar.classList.add('hidden');
         }
-      }
-    }
-
-    function normalizeState(data) {
-      const def = getDefaultState();
-      if (!data || typeof data !== 'object') return def;
-      return {
-        ...def,
-        ...data,
-        settings: { ...def.settings, ...(data.settings || {}) },
-        calendars: Array.isArray(data.calendars) && data.calendars.length ? data.calendars : def.calendars,
-        hydration: data.hydration?.date === todayISO ? data.hydration : { date: todayISO, count: 0 },
-        schedule: { ...def.schedule, ...(data.schedule || {}) },
-        habitLogs: data.habitLogs || {}
-      };
-    }
-
-    function loadLocalState() {
-      try {
-        const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (raw) {
-          state = normalizeState(JSON.parse(raw));
-        }
-      } catch (err) {
-        console.warn('Local storage load failed:', err);
-      }
-    }
-
-    async function saveStateToCloud(showNotification = false) {
-      try {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
-      } catch (err) {
-        console.warn('Local storage save failed:', err);
-      }
-
-      if (isCloudConnected && docRef) {
-        try {
-          updateSyncBadge('saving', 'שומר בענן...');
-          await setDoc(docRef, { ...state, updatedAt: Date.now() }, { merge: true });
-          const firstName = currentUser?.displayName ? currentUser.displayName.split(' ')[0] : 'ענן';
-          updateSyncBadge('cloud', `מסונכרן (${firstName}) ✓`);
-        } catch (err) {
-          console.error('Cloud save error:', err);
-          updateSyncBadge('local', 'שגיאת סנכרון');
-        }
       } else {
-        updateSyncBadge('local', 'התחברי לסנכרון');
-      }
-
-      if (showNotification) {
-        showToast('נשמר בהצלחה ♡');
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400';
+        label.textContent = 'התחברי לסנכרון';
+        avatar.classList.add('hidden');
       }
     }
 
-    async function initCloudSync() {
-      loadLocalState();
-      renderAll();
+    window.saveStateToCloud = async (showSavedToast = false) => {
+      if (!currentUser || !docRef) {
+        if (showSavedToast) showToast('נשמר מקומית — התחברי לגוגל לסנכרון בענן ☁️');
+        return;
+      }
+      try {
+        await setDoc(docRef, state, { merge: true });
+        if (showSavedToast) showToast('נשמר וסונכרן בענן ☁️');
+      } catch (err) {
+        console.error('Firestore save error:', err);
+        if (showSavedToast) showToast('שגיאה בשמירה לענן — בדקי את הרשאות Firestore');
+      }
+    };
 
+    function initCloudSync() {
+      renderAll();
       try {
         const app = initializeApp(USER_FIREBASE_CONFIG);
         auth = getAuth(app);
         db = getFirestore(app);
+        isCloudConnected = true;
 
         onAuthStateChanged(auth, (user) => {
           if (unsubscribeSnapshot) {
             unsubscribeSnapshot();
             unsubscribeSnapshot = null;
           }
-
-          if (!user) {
-            currentUser = null;
-            docRef = null;
-            isCloudConnected = false;
-            updateSyncBadge('local', 'התחברי לסנכרון');
-            return;
-          }
-
           currentUser = user;
-          docRef = doc(db, 'users', user.uid, 'planner', 'main');
-          isCloudConnected = true;
-          const firstName = user.displayName ? user.displayName.split(' ')[0] : 'ענן';
-          updateSyncBadge('cloud', `מסונכרן (${firstName}) ✓`);
+          updateSyncUI();
 
-          unsubscribeSnapshot = onSnapshot(docRef, (snap) => {
-            if (snap.exists()) {
-              state = normalizeState(snap.data());
-              try {
-                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
-              } catch (e) {}
-              renderAll();
-            } else {
-              saveStateToCloud(false);
-            }
-          }, (err) => {
-            console.warn('Firestore snapshot error:', err);
-            isCloudConnected = false;
-            updateSyncBadge('local', 'שמור במכשיר');
-          });
+          if (user) {
+            docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'planner', 'main');
+            unsubscribeSnapshot = onSnapshot(
+              docRef,
+              (snap) => {
+                if (snap.exists()) {
+                  state = normalizeState(snap.data());
+                  renderAll();
+                } else {
+                  saveStateToCloud(false);
+                }
+              },
+              (err) => {
+                console.error('Firestore snapshot error:', err);
+              }
+            );
+          } else {
+            docRef = null;
+          }
         });
       } catch (err) {
-        console.warn('Cloud sync unavailable, using local storage:', err);
-        updateSyncBadge('local', 'שמור במכשיר ✓');
+        console.error('Firebase init error:', err);
       }
     }
 
-    window.signInWithGoogle = async () => {
+    // ==================== GOOGLE AUTH & CALENDAR SYNC ====================
+    window.signInWithGoogle = async (withCalendarSync = true, forceConsent = false) => {
       if (!auth) {
         showToast('חיבור לענן לא זמין כרגע');
         return;
       }
       try {
         const provider = new GoogleAuthProvider();
-        await signInWithPopup(auth, provider);
+        provider.addScope('https://www.googleapis.com/auth/calendar.readonly');
+        if (forceConsent) {
+          provider.setCustomParameters({ prompt: 'consent' });
+        }
+        const result = await signInWithPopup(auth, provider);
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (credential?.accessToken) {
+          gcalAccessToken = credential.accessToken;
+        }
         closeModal();
         showToast('התחברת בהצלחה! הנתונים מסונכרנים בענן ♡');
+        if (withCalendarSync && gcalAccessToken) {
+          syncGoogleCalendar(false, true);
+        }
       } catch (err) {
         console.error('Google Sign-In error:', err);
         const errBox = document.getElementById('authErrorBox');
@@ -903,10 +897,245 @@
       if (!auth) return;
       try {
         await signOut(auth);
+        gcalAccessToken = null;
         closeModal();
         showToast('התנתקת מהחשבון');
       } catch (err) {
         console.error('Sign-Out error:', err);
+      }
+    };
+
+    // ==================== LIVE GOOGLE CALENDAR SYNC ====================
+    function setGCalSyncLoading(loading) {
+      isSyncingGCal = loading;
+      const lbl = document.getElementById('gcalSyncSidebarLabel');
+      const btn = document.getElementById('gcalSyncSidebarBtn');
+      if (lbl) lbl.textContent = loading ? 'מסנכרן מגוגל קלנדר...' : 'סנכרון חי מגוגל קלנדר';
+      if (btn) btn.disabled = loading;
+    }
+
+    function openGCalApiHelpModal() {
+      openModal('הפעלת Google Calendar API 🗓️', `
+        <div class="space-y-3.5 text-xs sm:text-sm text-blush-text leading-relaxed">
+          <p>כדי שהאתר יוכל לשאוב את היומנים שלך מגוגל קלנדר בזמן אמת, צריך להדליק את ה-API בפרויקט שלך (פעולה חד-פעמית של 10 שניות):</p>
+          <ol class="list-decimal list-inside space-y-2 bg-blush-bg p-3.5 rounded-2xl border border-blush-border text-xs">
+            <li>לחצי על הקישור למטה (ייפתח ישירות בפרויקט <b>my-planner-87bdb</b>).</li>
+            <li>לחצי על הכפתור הכחול <b>Enable</b> (הפעל).</li>
+            <li>חזרי לכאן ולחצי שוב על <b>סנכרון חי מגוגל קלנדר</b>!</li>
+          </ol>
+          <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=my-planner-87bdb" target="_blank" rel="noopener noreferrer"
+             class="block w-full text-center py-2.5 px-4 rounded-xl bg-blush-accent hover:bg-blush-accentHover text-white font-bold text-xs transition-colors">
+            🔗 פתח את Google Calendar API להפעלה
+          </a>
+          <div class="flex justify-end">
+            <button onclick="closeModal()" class="px-4 py-1.5 rounded-xl text-xs text-blush-muted hover:bg-blush-bg">סגירה</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function openGoogleCalendarsPickerModal(googleCals) {
+      pendingGoogleCalendars = googleCals;
+      const listHtml = googleCals.map((cal, idx) => `
+        <label class="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-blush-bg/70 hover:bg-blush-soft/50 border border-blush-border cursor-pointer transition-colors">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <input type="checkbox" data-gcal-pick="${idx}" ${cal.visible ? 'checked' : ''} class="w-4 h-4 accent-[#C96886] rounded" />
+            <span class="w-3 h-3 rounded-full shrink-0" style="background-color: ${cal.color};"></span>
+            <span class="text-xs sm:text-sm font-semibold text-blush-plum truncate">${escapeHTML(cal.name)}</span>
+          </div>
+          ${cal.primary ? '<span class="text-[10px] px-2 py-0.5 rounded-full bg-white border border-blush-border text-blush-muted shrink-0">ראשי</span>' : ''}
+        </label>
+      `).join('');
+
+      openModal('בחרי יומנים לשאיבה מגוגל קלנדר 🗓️', `
+        <div class="space-y-4">
+          <p class="text-xs text-blush-muted">סמני את היומנים שתרצי להציג באתר (תמיד תוכלי להדליק או לכבות אותם גם מהתפריט בצד):</p>
+          <div class="max-h-60 overflow-y-auto space-y-2 pl-1">
+            ${listHtml || '<p class="text-xs text-blush-muted text-center py-4">לא נמצאו יומנים בחשבון</p>'}
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-medium text-blush-muted hover:bg-blush-bg">ביטול</button>
+            <button type="button" onclick="confirmGoogleCalendarsSync()" class="px-4 py-2 rounded-xl text-xs font-bold bg-blush-accent text-white hover:bg-blush-accentHover">
+              שאיבה וסנכרון אירועים ✨
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    window.confirmGoogleCalendarsSync = async () => {
+      const checkboxes = document.querySelectorAll('[data-gcal-pick]');
+      checkboxes.forEach(cb => {
+        const idx = Number(cb.getAttribute('data-gcal-pick'));
+        if (pendingGoogleCalendars[idx]) {
+          pendingGoogleCalendars[idx].visible = cb.checked;
+        }
+      });
+
+      // Merge chosen Google calendars into state.calendars
+      const syncedCalendars = [];
+      pendingGoogleCalendars.forEach(gItem => {
+        let localCal = state.calendars.find(c => c.googleId === gItem.googleId);
+        if (!localCal) {
+          localCal = {
+            id: 'gcal_' + uid(),
+            googleId: gItem.googleId,
+            name: gItem.name,
+            color: gItem.color,
+            visible: gItem.visible,
+            isGoogle: true
+          };
+          state.calendars.push(localCal);
+        } else {
+          localCal.name = gItem.name;
+          localCal.visible = gItem.visible;
+          localCal.isGoogle = true;
+        }
+        if (localCal.visible) syncedCalendars.push(localCal);
+      });
+
+      closeModal();
+      await fetchGoogleCalendarEvents(syncedCalendars);
+    };
+
+    async function fetchGoogleCalendarEvents(calendarsToSync) {
+      setGCalSyncLoading(true);
+      try {
+        const timeMin = addDays(today, -14).toISOString();
+        const timeMax = addDays(today, 60).toISOString();
+        let totalImported = 0;
+
+        // Clear previously synced Google events (keep manual & .ics events intact)
+        Object.keys(state.schedule || {}).forEach(dayKey => {
+          state.schedule[dayKey] = (state.schedule[dayKey] || []).filter(ev => !ev.isGoogle);
+        });
+
+        await Promise.all(calendarsToSync.map(async (cal) => {
+          try {
+            const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.googleId)}/events` +
+              `?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}` +
+              `&singleEvents=true&orderBy=startTime&maxResults=150`;
+            const evRes = await fetch(url, {
+              headers: { Authorization: `Bearer ${gcalAccessToken}` }
+            });
+            if (!evRes.ok) return;
+            const evData = await evRes.json();
+
+            (evData.items || []).forEach(item => {
+              if (item.status === 'cancelled' || !item.start) return;
+              let dateISO = null;
+              let startStr = 'כל היום';
+              let endStr = '';
+
+              if (item.start.dateTime) {
+                const startObj = new Date(item.start.dateTime);
+                dateISO = formatDateISO(startObj);
+                startStr = `${String(startObj.getHours()).padStart(2, '0')}:${String(startObj.getMinutes()).padStart(2, '0')}`;
+                if (item.end?.dateTime) {
+                  const endObj = new Date(item.end.dateTime);
+                  endStr = `${String(endObj.getHours()).padStart(2, '0')}:${String(endObj.getMinutes()).padStart(2, '0')}`;
+                }
+              } else if (item.start.date) {
+                dateISO = item.start.date;
+              }
+
+              if (!dateISO) return;
+              const dayKey = String(new Date(dateISO + 'T00:00:00').getDay());
+              if (!state.schedule[dayKey]) state.schedule[dayKey] = [];
+              state.schedule[dayKey].push({
+                id: 'gev_' + (item.id || uid()),
+                googleEventId: item.id,
+                isGoogle: true,
+                title: item.summary || '(ללא כותרת)',
+                date: dateISO,
+                start: startStr,
+                end: endStr,
+                location: item.location || '',
+                calendarId: cal.id
+              });
+              totalImported++;
+            });
+          } catch (calErr) {
+            console.warn('Error fetching calendar events for', cal.name, calErr);
+          }
+        }));
+
+        renderAll();
+        saveStateToCloud(false);
+        showToast(`נשאבו ${totalImported} אירועים מ-${calendarsToSync.length} יומני גוגל! 🌸`);
+      } catch (err) {
+        console.error('Google Calendar Events fetch error:', err);
+        showToast('לא הצלחנו לשאוב את האירועים כרגע. נסי שוב.');
+      } finally {
+        setGCalSyncLoading(false);
+      }
+    }
+
+    window.syncGoogleCalendar = async (silentReauth = false, openPicker = true) => {
+      if (isSyncingGCal) return;
+      if (!auth) {
+        showToast('חיבור לגוגל לא זמין כרגע');
+        return;
+      }
+
+      if (!gcalAccessToken) {
+        if (silentReauth) return;
+        await window.signInWithGoogle(true, true);
+        return;
+      }
+
+      setGCalSyncLoading(true);
+      try {
+        const calListRes = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
+          headers: { Authorization: `Bearer ${gcalAccessToken}` }
+        });
+
+        if (calListRes.status === 401) {
+          gcalAccessToken = null;
+          setGCalSyncLoading(false);
+          if (!silentReauth) {
+            showToast('פג תוקף החיבור לגוגל — מתחבר מחדש...');
+            await window.signInWithGoogle(true, true);
+          }
+          return;
+        }
+
+        if (calListRes.status === 403) {
+          setGCalSyncLoading(false);
+          openGCalApiHelpModal();
+          return;
+        }
+
+        if (!calListRes.ok) {
+          throw new Error('Failed to fetch calendarList: ' + calListRes.status);
+        }
+
+        const calListData = await calListRes.json();
+        const rawGoogleCals = (calListData.items || []).filter(c => !c.deleted && c.accessRole !== 'none');
+
+        const mappedCals = rawGoogleCals.map((gCal, idx) => {
+          const existing = state.calendars.find(c => c.googleId === gCal.id);
+          return {
+            googleId: gCal.id,
+            name: gCal.summaryOverride || gCal.summary || 'יומן גוגל',
+            color: existing?.color || PASTEL_CALENDAR_COLORS[(state.calendars.length + idx) % PASTEL_CALENDAR_COLORS.length].hex,
+            visible: existing ? existing.visible !== false : (gCal.primary ? true : gCal.selected !== false),
+            primary: !!gCal.primary
+          };
+        });
+
+        setGCalSyncLoading(false);
+
+        if (openPicker) {
+          openGoogleCalendarsPickerModal(mappedCals);
+        } else {
+          pendingGoogleCalendars = mappedCals;
+          await window.confirmGoogleCalendarsSync();
+        }
+      } catch (err) {
+        console.error('Google Calendar Sync error:', err);
+        setGCalSyncLoading(false);
+        showToast('לא הצלחנו לסנכרן כרגע. נסי שוב בעוד רגע.');
       }
     };
 
@@ -1020,6 +1249,7 @@
                   ${checked ? '<svg class="w-3 h-3 text-white" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>' : ''}
                 </span>
                 <span class="text-xs font-medium truncate ${checked ? 'text-blush-text' : 'text-blush-muted line-through'}">${escapeHTML(cal.name)}</span>
+                ${cal.isGoogle ? '<span class="text-[9px] px-1.5 py-0.5 rounded-full bg-blush-bg border border-blush-border text-blush-accent font-bold shrink-0" title="מסונכרן מגוגל קלנדר">G</span>' : ''}
                 <span class="text-[10px] px-1.5 py-0.5 rounded-full bg-blush-soft/70 text-blush-muted shrink-0">${count}</span>
               </button>
               <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
@@ -1176,11 +1406,27 @@
       weekBtn.className = 'px-3 py-1 rounded-full font-medium transition-colors ' +
         (ui.scheduleViewMode === 'week' ? 'bg-blush-accent text-white' : 'text-blush-muted hover:text-blush-plum');
 
+      // Base week to display (either the week of the selected calendar date, or current week)
+      const activeWeekStart = getStartOfWeek(ui.selectedDateISO ? new Date(ui.selectedDateISO + 'T00:00:00') : today);
+      const getEventsForDay = (dayIdx) => {
+        const targetISO = formatDateISO(addDays(activeWeekStart, dayIdx));
+        return [...(state.schedule[String(dayIdx)] || [])]
+          .filter(ev => isEventVisible(ev))
+          .filter(ev => !ev.date || ev.date === targetISO)
+          .sort((a, b) => {
+            if (a.start === 'כל היום') return -1;
+            if (b.start === 'כל היום') return 1;
+            return (a.start || '').localeCompare(b.start || '');
+          });
+      };
+
       const tabsEl = document.getElementById('scheduleDayTabs');
       tabsEl.innerHTML = HEBREW_DAYS_SHORT.map((label, idx) => {
+        const dayDate = addDays(activeWeekStart, idx);
+        const dayISO = formatDateISO(dayDate);
         const active = ui.selectedDayOfWeek === idx && ui.scheduleViewMode === 'day';
-        const isToday = today.getDay() === idx;
-        const count = (state.schedule[String(idx)] || []).filter(isEventVisible).length;
+        const isToday = dayISO === todayISO;
+        const count = getEventsForDay(idx).length;
         return `
           <button onclick="selectScheduleDay(${idx})" class="py-2 px-1 rounded-xl border text-center transition-all ${
             active
@@ -1189,7 +1435,7 @@
                 ? 'bg-blush-soft/80 text-blush-plum border-blush-border font-semibold'
                 : 'bg-blush-bg/60 text-blush-text border-blush-border/70 hover:bg-blush-soft/40'
           }">
-            <div class="text-xs font-bold">${label}</div>
+            <div class="text-xs font-bold">${label} <span class="text-[10px] font-normal opacity-80">${dayDate.getDate()}</span></div>
             <div class="text-[10px] mt-0.5 ${active ? 'text-white/85' : 'text-blush-muted'}">${count ? count + ' אירועים' : 'פנוי'}</div>
           </button>
         `;
@@ -1198,10 +1444,7 @@
       const contentEl = document.getElementById('scheduleContent');
 
       if (ui.scheduleViewMode === 'day') {
-        const events = [...(state.schedule[String(ui.selectedDayOfWeek)] || [])]
-          .filter(ev => isEventVisible(ev))
-          .filter(ev => !ui.selectedDateISO || !ev.date || ev.date === ui.selectedDateISO)
-          .sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+        const events = getEventsForDay(ui.selectedDayOfWeek);
 
         if (!events.length) {
           contentEl.innerHTML = `
@@ -1215,13 +1458,14 @@
 
         contentEl.innerHTML = `<div class="space-y-2.5">` + events.map(ev => {
           const cal = getCalendarById(ev.calendarId);
+          const timeDisplay = ev.end ? `${escapeHTML(ev.start)} - ${escapeHTML(ev.end)}` : escapeHTML(ev.start);
           return `
             <div class="group flex items-center justify-between gap-3 p-3 rounded-2xl bg-blush-bg/55 hover:bg-blush-soft/40 border border-blush-border/70 transition-colors"
                  style="border-right: 4px solid ${cal.color};">
               <div class="flex items-center gap-3 min-w-0">
                 <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color: ${cal.color};"></span>
                 <div class="text-xs font-semibold text-blush-muted whitespace-nowrap tabular-nums">
-                  ${escapeHTML(ev.start)} - ${escapeHTML(ev.end)}
+                  ${timeDisplay}
                 </div>
                 <div class="min-w-0">
                   <div class="flex items-center gap-2">
@@ -1235,7 +1479,7 @@
                 </div>
               </div>
               <div class="flex items-center gap-1 shrink-0">
-                <button onclick="addEventToGoogleCalendar(${ui.selectedDayOfWeek}, '${ev.id}')" class="opacity-70 group-hover:opacity-100 text-xs text-blush-accent hover:bg-blush-soft p-1.5 rounded-lg transition-colors" title="הוסף לגוגל קלנדר">📅</button>
+                ${!ev.isGoogle ? `<button onclick="addEventToGoogleCalendar(${ui.selectedDayOfWeek}, '${ev.id}')" class="opacity-70 group-hover:opacity-100 text-xs text-blush-accent hover:bg-blush-soft p-1.5 rounded-lg transition-colors" title="הוסף לגוגל קלנדר">📅</button>` : '<span class="text-[10px] text-blush-muted px-1" title="מסונכרן מגוגל קלנדר">G</span>'}
                 <button onclick="deleteEvent(${ui.selectedDayOfWeek}, '${ev.id}')" class="opacity-60 group-hover:opacity-100 text-xs text-blush-muted hover:text-rose-600 p-1.5 rounded-lg" title="מחיקה">✕</button>
               </div>
             </div>
@@ -1244,9 +1488,7 @@
       } else {
         contentEl.innerHTML = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pl-1">` +
           HEBREW_DAYS_FULL.map((dayName, idx) => {
-            const events = [...(state.schedule[String(idx)] || [])]
-              .filter(isEventVisible)
-              .sort((a, b) => (a.start || '').localeCompare(b.start || ''));
+            const events = getEventsForDay(idx);
             return `
               <div class="p-3 rounded-2xl bg-blush-bg/60 border border-blush-border/70">
                 <div class="flex items-center justify-between mb-2">
@@ -1786,10 +2028,14 @@
             <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
               ✓ היומן שלך מסונכרן אוטומטית בזמן אמת בין המחשב לטלפון.
             </div>
+            <button onclick="closeModal(); syncGoogleCalendar(false);" class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-l from-[#C96886] to-[#D67A96] hover:from-[#B55573] hover:to-[#C96886] text-white font-bold text-xs flex items-center justify-center gap-2 transition-all">
+              <span>🔄</span>
+              <span>סנכרני עכשיו אירועים מגוגל קלנדר</span>
+            </button>
             <div class="flex items-center justify-between pt-2">
               <button onclick="signOutFromGoogle()" class="px-3.5 py-2 rounded-xl text-xs font-medium text-rose-600 hover:bg-rose-50 transition-colors">התנתקות</button>
               <div class="flex gap-2">
-                <button onclick="saveStateToCloud(true); closeModal();" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-blush-soft text-blush-plum hover:bg-blush-border transition-colors">סנכרני עכשיו</button>
+                <button onclick="saveStateToCloud(true); closeModal();" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-blush-soft text-blush-plum hover:bg-blush-border transition-colors">שמרי בענן</button>
                 <button onclick="closeModal()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-blush-accent text-white hover:bg-blush-accentHover">סגירה</button>
               </div>
             </div>
